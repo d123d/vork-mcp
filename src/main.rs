@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const SERVER_INFO: (&str, &str) = ("vork-mcp", "1.1.0");
+const SERVER_INFO: (&str, &str) = ("vork-mcp", env!("CARGO_PKG_VERSION"));
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_INLINE_BYTES: usize = 4 * 1024 * 1024;
 const HEAVY_WAIT_SECS: u64 = 120;

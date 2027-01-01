@@ -16,12 +16,16 @@ const IDENTITY: [f64; 16] = [
 /// Triangle-pair tests allowed per scene before the coplanar pass stops.
 const PAIR_BUDGET: u64 = 20_000_000;
 
+#[derive(Clone)]
 pub struct Part {
     pub name: String,
     pub tris: Vec<[V3; 3]>,
     pub skinned: bool,
     pub missing_uv: bool,
     pub mirrored: bool,
+    /// Copies of this mesh in the scene; `repeat` marks all but the first.
+    pub copies: u64,
+    pub repeat: bool,
 }
 
 struct Glb {
@@ -184,6 +188,8 @@ impl Glb {
                 name,
                 tris: vec![],
                 skinned: !n["skin"].is_null(),
+                copies: 1,
+                repeat: false,
                 missing_uv: false,
                 mirrored: m_det(&w) < 0.0,
             };
@@ -498,7 +504,8 @@ pub fn audit(
     for (p, b, copies) in parts
         .iter()
         .zip(boxes.iter().copied())
-        .map(|(p, b)| (p, b, 1))
+        .filter(|(p, _)| !p.repeat)
+        .map(|(p, b)| (p, b, p.copies))
         .chain(protos)
     {
         let ext = sub(b.hi, b.lo);
@@ -602,9 +609,19 @@ pub fn audit(
                 group[ra] = rb;
             }
             if tested < PAIR_BUDGET {
-                let mut area = 0.0;
+                let (mut area, mut worst, mut spot) = (0.0, 0.0, [0.0; 3]);
                 bvh[&a].pairs(&bvh[&b], 2e-4, &mut |x, y| {
-                    area += coplanar_overlap(x, y, 2e-4);
+                    let o = coplanar_overlap(x, y, 2e-4);
+                    area += o;
+                    if o > worst {
+                        // Centre of the smaller triangle: it lies in or near the overlap.
+                        let t = if len(tri_normal(x)) < len(tri_normal(y)) {
+                            x
+                        } else {
+                            y
+                        };
+                        (worst, spot) = (o, mul(add(add(t[0], t[1]), t[2]), 1.0 / 3.0));
+                    }
                     tested += 1;
                     tested >= PAIR_BUDGET
                 });
@@ -613,7 +630,7 @@ pub fn audit(
                         "z_fighting",
                         "error",
                         &parts[a].name,
-                        json!({"with": parts[b].name, "area_m2": r(area, 5)}),
+                        json!({"with": parts[b].name, "area_m2": r(area, 5), "worst_at": r3(spot), "worst_m2": r(worst, 5)}),
                     );
                 }
             }
@@ -632,24 +649,42 @@ pub fn audit(
         for &i in &order {
             islands.entry(root(&mut group, i)).or_default().push(i);
         }
+        // Copies of one mesh that float alone make one finding, not one each.
+        let mut alone: BTreeMap<&str, Vec<(f64, usize)>> = BTreeMap::new();
         for (g, members) in islands {
             let low = members
                 .iter()
                 .map(|&i| boxes[i].lo[1])
                 .fold(f64::INFINITY, f64::min);
-            if g != anchor && ground.is_none_or(|y| low > y + tol) {
-                let names: Vec<&str> = members
-                    .iter()
-                    .take(12)
-                    .map(|&i| parts[i].name.as_str())
-                    .collect();
-                add_f(
-                    "floating",
-                    "warn",
-                    names[0],
-                    json!({"lowest_y": r(low, 4), "parts": members.len(), "names": names}),
-                );
+            if g == anchor || ground.is_some_and(|y| low <= y + tol) {
+                continue;
             }
+            let first = &parts[members[0]];
+            if members.len() == 1 && first.copies > 1 {
+                let mesh = first.name.rsplit_once('[').map_or("", |n| n.0);
+                alone.entry(mesh).or_default().push((low, members[0]));
+                continue;
+            }
+            let names: Vec<&str> = members
+                .iter()
+                .take(12)
+                .map(|&i| parts[i].name.as_str())
+                .collect();
+            add_f(
+                "floating",
+                "warn",
+                names[0],
+                json!({"lowest_y": r(low, 4), "parts": members.len(), "names": names}),
+            );
+        }
+        for (mesh, all) in alone {
+            let &(low, i) = all.iter().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+            add_f(
+                "floating",
+                "warn",
+                mesh,
+                json!({"lowest_y": r(low, 4), "copies_floating": all.len(), "copies": parts[i].copies, "lowest_copy": parts[i].name}),
+            );
         }
     }
     let total = single as u64
@@ -687,6 +722,9 @@ pub fn audit(
 /// Triangles above which the contact and coplanar passes are skipped.
 const CONTACT_LIMIT: usize = 12_000_000;
 
+/// An instanced node and the local transforms of its copies.
+type Copies = Option<(String, Vec<[f64; 16]>)>;
+
 struct Found {
     name: String,
     /// Asset file, or None for a native mesh node.
@@ -694,10 +732,64 @@ struct Found {
     geometry: Value,
     skinned: bool,
     copies: u64,
+    /// The instanced node and its copies' local transforms, when few enough to place.
+    placed: Copies,
+    /// Instanced, but the copies' places are unknown.
+    hidden_offset: bool,
+}
+
+/// Nodes with up to this many copies take part in the contact tests.
+const PLACE_LIMIT: u64 = 64;
+
+/// Local transforms of fixed instances; None when they are animated, computed or not plain files.
+fn placements(inst: &Value, count: u64) -> Option<Vec<[f64; 16]>> {
+    if count == 0
+        || count > PLACE_LIMIT
+        || ["count", "take", "output"]
+            .iter()
+            .any(|k| !inst[*k].is_null())
+    {
+        return None;
+    }
+    let column = |key: &str, ty: &str, n: usize| -> Option<Vec<Vec<f64>>> {
+        let b = &inst["attributes"][key];
+        if b.is_null() {
+            return Some(vec![]);
+        }
+        if b["type"] != ty || !b["stride"].is_null() {
+            return None;
+        }
+        let body = std::fs::read(b["file"].as_str()?).ok()?;
+        let at = b["offset"].as_u64().unwrap_or(0) as usize;
+        let raw = body.get(at..at + count as usize * n * 4)?;
+        let num = |c: &[u8; 4]| f32::from_le_bytes(*c) as f64;
+        let all: Vec<f64> = raw.as_chunks::<4>().0.iter().map(num).collect();
+        Some(all.chunks(n).map(<[f64]>::to_vec).collect())
+    };
+    let (t, q, s) = (
+        column("TRANSLATION", "vec3", 3)?,
+        column("ROTATION", "vec4", 4)?,
+        column("SCALE", "vec3", 3)?,
+    );
+    let row = |i: usize| {
+        let mut n = json!({});
+        for (k, c) in [("translation", &t), ("rotation", &q), ("scale", &s)] {
+            if let Some(v) = c.get(i) {
+                n[k] = json!(v);
+            }
+        }
+        Glb::local(&n)
+    };
+    Some((0..count as usize).map(row).collect())
 }
 
 /// Visible mesh and asset nodes, naming unnamed ones so `vork ask` can find them.
-fn collect(nodes: &mut Value, copies: u64, count: &mut usize, out: &mut Vec<Found>) {
+fn collect(
+    nodes: &mut Value,
+    (copies, placed, unknown): (u64, &Copies, bool),
+    count: &mut usize,
+    out: &mut Vec<Found>,
+) {
     for n in nodes.as_array_mut().into_iter().flatten() {
         *count += 1;
         if n["visible"] == false || n["active"] == false {
@@ -710,13 +802,17 @@ fn collect(nodes: &mut Value, copies: u64, count: &mut usize, out: &mut Vec<Foun
             .as_object()
             .and_then(|a| a.values().next())
             .cloned();
-        let copies = copies
-            * if n["instances"].is_null() {
-                1
-            } else {
-                col.and_then(|c| c["count"].as_u64()).unwrap_or(0)
-            };
         let name = n["name"].as_str().unwrap_or("").to_string();
+        let own = col.and_then(|c| c["count"].as_u64()).unwrap_or(0);
+        let (copies, placed, unknown) = if n["instances"].is_null() {
+            (copies, placed.clone(), unknown)
+        } else if placed.is_none() && !unknown {
+            let p = placements(&n["instances"], own);
+            let lost = p.is_none();
+            (own, p.map(|p| (name.clone(), p)), lost)
+        } else {
+            (copies * own, None, true) // instances inside instances: mesh checks only
+        };
         let (kind, skinned) = (n["type"].as_str().unwrap_or(""), !n["skin"].is_null());
         let found = |file, geometry| Found {
             name,
@@ -724,6 +820,8 @@ fn collect(nodes: &mut Value, copies: u64, count: &mut usize, out: &mut Vec<Foun
             geometry,
             skinned,
             copies,
+            hidden_offset: unknown,
+            placed: placed.clone(),
         };
         if kind == "asset" {
             out.push(found(n["file"].as_str().map(String::from), Value::Null));
@@ -731,7 +829,7 @@ fn collect(nodes: &mut Value, copies: u64, count: &mut usize, out: &mut Vec<Foun
             out.push(found(None, n["geometry"].clone()));
         }
         if !n["children"].is_null() {
-            collect(&mut n["children"], copies, count, out);
+            collect(&mut n["children"], (copies, &placed, unknown), count, out);
         }
     }
 }
@@ -815,7 +913,7 @@ fn read_scene(scene: &str, tmp: &Path, at: f64, only: Option<&str>) -> Result<Sc
     let buffers = v["buffers"].clone();
     inline_counts(&mut v["nodes"], &buffers);
     let mut found = vec![];
-    collect(&mut v["nodes"], 1, &mut 0, &mut found);
+    collect(&mut v["nodes"], (1, &None, false), &mut 0, &mut found);
     if let Some(n) = only {
         found.retain(|f| f.name == n);
     }
@@ -833,9 +931,16 @@ fn read_scene(scene: &str, tmp: &Path, at: f64, only: Option<&str>) -> Result<Sc
         .push(json!({"type": "node", "name": GROUP, "children": group}));
     let file = tmp.join("scene.json").to_string_lossy().to_string();
     std::fs::write(&file, v.to_string()).map_err(|e| e.to_string())?;
+    let ask = |n: &str| json!({"node": n, "read": "transform", "at": at});
+    // One transform per node, then one for the instanced node above it.
     let q: Vec<Value> = found
         .iter()
-        .map(|f| json!({"node": f.name, "read": "transform", "at": at}))
+        .map(|f| ask(&f.name))
+        .chain(
+            found
+                .iter()
+                .map(|f| ask(f.placed.as_ref().map_or(&f.name, |p| &p.0))),
+        )
         .collect();
     let world = vork_json(&["ask", &file, "-"], Some(&json!(q).to_string()))?;
     let glb = tmp.join("scene.glb");
@@ -860,11 +965,14 @@ fn read_scene(scene: &str, tmp: &Path, at: f64, only: Option<&str>) -> Result<Sc
         notes.extend(n);
     }
     for (i, f) in found.iter().enumerate() {
-        let m: [f64; 16] = world[i]
-            .as_array()
-            .map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>())
-            .and_then(|a| a.try_into().ok())
-            .ok_or(format!("no world transform for {}", f.name))?;
+        let matrix = |i: usize| -> Result<[f64; 16], String> {
+            world[i]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>())
+                .and_then(|a| a.try_into().ok())
+                .ok_or(format!("no world transform for {}", f.name))
+        };
+        let m = matrix(i)?;
         let own = match &f.file {
             None => match meshes.remove(&format!("{GROUP}_{i}")) {
                 Some(p) => vec![placed(
@@ -899,7 +1007,31 @@ fn read_scene(scene: &str, tmp: &Path, at: f64, only: Option<&str>) -> Result<Sc
                 }
             },
         };
-        if f.copies == 1 {
+        // `own` sits where the node would be without instances: move it to each copy.
+        let parent = matrix(found.len() + i)?;
+        let moves = f
+            .placed
+            .as_ref()
+            .zip(m_inv(&parent))
+            .map(|((_, all), inv)| {
+                all.iter()
+                    .map(|c| m_mul(&m_mul(&parent, c), &inv))
+                    .collect::<Vec<_>>()
+            });
+        if let Some(moves) = moves {
+            for p in own {
+                for (k, c) in moves.iter().enumerate() {
+                    let name = if f.copies == 1 {
+                        p.name.clone()
+                    } else {
+                        format!("{}[{k}]", p.name)
+                    };
+                    let mut q = placed(p.clone(), c, name);
+                    (q.copies, q.repeat) = (f.copies, k > 0);
+                    parts.push(q);
+                }
+            }
+        } else if f.copies == 1 && !f.hidden_offset {
             parts.extend(own);
         } else {
             instanced.extend(own.into_iter().map(|p| (p, f.copies)));
@@ -1000,6 +1132,8 @@ mod tests {
             tris,
             skinned: false,
             missing_uv: false,
+            copies: 1,
+            repeat: false,
             mirrored: false,
         }
     }
@@ -1069,5 +1203,31 @@ mod tests {
         assert!(k.iter().any(|f| f.0 == "duplicate"));
         assert!(k.iter().any(|f| f.0 == "z_fighting"));
         assert_eq!(k.iter().filter(|f| f.0 == "floating").count(), 1, "{k:?}");
+    }
+
+    #[test]
+    fn instances_stand_where_their_buffers_say() {
+        let dir = std::env::temp_dir().join(format!("vork_audit_inst_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.bin");
+        let raw: Vec<u8> = [5.0f32, 0.0, 0.0, 9.0, 1.0, 0.0]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        std::fs::write(&file, raw).unwrap();
+        let column = json!({"file": file, "offset": 0, "type": "vec3", "count": 2});
+        let mut nodes = json!([{"name": "i", "instances": {"attributes": {"TRANSLATION": column}},
+            "children": [{"name": "c", "type": "asset", "file": "x.glb"}]},
+            {"name": "sim", "instances": {"take": "t", "attributes": {}},
+            "children": [{"name": "d", "type": "asset", "file": "x.glb"}]}]);
+        let mut out = vec![];
+        collect(&mut nodes, (1, &None, false), &mut 0, &mut out);
+        let (name, all) = out[0].placed.clone().unwrap();
+        assert_eq!((name.as_str(), all.len(), out[0].copies), ("i", 2, 2));
+        assert_eq!(m_pos(&all[1]), [9.0, 1.0, 0.0]);
+        assert!(out[1].placed.is_none() && out[1].hidden_offset);
+        let back = m_mul(&all[1], &m_inv(&all[1]).unwrap());
+        assert!(back.iter().zip(IDENTITY).all(|(a, b)| (a - b).abs() < 1e-9));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

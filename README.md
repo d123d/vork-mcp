@@ -51,7 +51,8 @@ vork-mcp vork_audit '{"scene": "scene.json", "report": "audit.json"}'
 ### Limits
 
 - `vork_audit`: reads `.glb` and `.gltf` assets, not FBX or USD (reported in `notes`). Skinned parts are
-  read in bind pose; they and instanced copies get mesh checks but no contact tests. Material
+  read in bind pose; they and nodes with more than 64 (or animated) instances
+  get mesh checks but no contact tests. Material
   displacement is not applied. Contact tests stop above 12 million single-copy triangles.
 - `vork_gait`: the actor must be a root node, standing on its origin. Flat ground only.
 - `vork_photo_camera`: one uncropped photo without lens distortion. No video solving.
@@ -60,6 +61,7 @@ vork-mcp vork_audit '{"scene": "scene.json", "report": "audit.json"}'
 
 ```bash
 cargo build --release   # -> target/release/vork-mcp.exe
+build.cmd               # the same on Windows while an old server is still running
 cargo test              # unit tests + e2e (e2e skips when vork missing or GPU held)
 ```
 

@@ -129,6 +129,17 @@ pub fn m_mul(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
 pub fn m_point(m: &[f64; 16], p: V3) -> V3 {
     [0, 1, 2].map(|i| m[i] * p[0] + m[4 + i] * p[1] + m[8 + i] * p[2] + m[12 + i])
 }
+pub fn m_inv(m: &[f64; 16]) -> Option<[f64; 16]> {
+    let rows: Vec<Vec<f64>> = (0..4)
+        .map(|r| (0..4).map(|c| m[c * 4 + r]).collect())
+        .collect();
+    let mut out = [0.0; 16];
+    for c in 0..4 {
+        let unit = (0..4).map(|r| f64::from(r == c)).collect();
+        out[c * 4..c * 4 + 4].copy_from_slice(&solve(rows.clone(), unit)?);
+    }
+    Some(out)
+}
 pub fn m_det(m: &[f64; 16]) -> f64 {
     dot(
         [m[0], m[1], m[2]],
