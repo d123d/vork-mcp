@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -15,9 +17,20 @@ SERVER = REPO / "vork_mcp.py"
 
 class TestVorkMcp(unittest.TestCase):
     def test_end_to_end(self) -> None:
+        vork = shutil.which("vork")
+        if vork is None:
+            self.skipTest("vork CLI not on PATH")
+        for port in (8010, 8005):  # Muse / Seppia holding the single GPU
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    self.skipTest(f"local model on :{port} holds the GPU; render test must wait")
+            except OSError:
+                pass
+        # On Windows `vork` is a .cmd shim; CreateProcess cannot run it directly.
+        argv = ["cmd", "/c", vork] if vork.lower().endswith((".cmd", ".bat")) else [vork]
         with tempfile.TemporaryDirectory(prefix="vork_mcp_test_") as td:
             tmp = Path(td)
-            subprocess.run(["vork", "init", str(tmp / "shot")], check=True, capture_output=True)
+            subprocess.run([*argv, "init", str(tmp / "shot")], check=True, capture_output=True)
             scene = str(tmp / "shot" / "scene.json")
             out_png = str(tmp / "out.png")
 
