@@ -43,6 +43,8 @@ cargo test              # unit tests + e2e (e2e skips when vork missing or GPU h
 
 - Rust 1.70+ and [Vork](https://vork.world) installed (`%LOCALAPPDATA%\Programs\vork`
   on Windows, or `VORK_BIN` env var)
+- Env: `VORK_MCP_IDLE_SEC` (warm-session idle close, default 600), `VORK_MCP_REQUEST_TIMEOUT_SEC`
+  (per-request session timeout, default 600), `VORK_BIN`, `AI_ROOT`
 
 ## MCP Config Example
 
