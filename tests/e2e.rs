@@ -1,4 +1,4 @@
-﻿//! End-to-end stdio test against a real `vork` binary.
+//! End-to-end stdio test against a real `vork` binary.
 //! Renders on CPU (lavapipe) so it runs even while a local model holds the
 //! GPU; skips only when vork is missing.
 
@@ -90,9 +90,59 @@ fn end_to_end() {
             "vork_ask",
             "vork_render",
             "vork_session_close",
-            "vork_help"
+            "vork_help",
+            "vork_audit",
+            "vork_motion",
+            "vork_camera_move",
+            "vork_light_rig",
+            "vork_gait",
+            "vork_photo_camera",
+            "vork_compare"
         ]
     );
+
+    // Ported tools: each reads or writes the starter scene through vork.
+    let mut id = 100;
+    let mut ok = |name: &str, args: serde_json::Value| -> serde_json::Value {
+        id += 1;
+        let r = call!(id, name, args);
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(r["result"]["isError"], false, "{name}: {text}");
+        serde_json::from_str(text).unwrap()
+    };
+    let before = std::fs::read(&scene).unwrap();
+    let r = ok("vork_audit", serde_json::json!({"scene": scene}));
+    assert_eq!((&r["pass"], &r["parts"]), (&true.into(), &3.into()));
+    let cam = ok(
+        "vork_camera_move",
+        serde_json::json!({"scene": scene, "subject": ["blue", "coral"], "move": "turntable"}),
+    );
+    assert_eq!(cam["subject_inside_min"], 1.0);
+    let moved = cam["out"].as_str().unwrap();
+    let r = ok(
+        "vork_motion",
+        serde_json::json!({"scene": moved, "nodes": "kit_cam", "loop": true}),
+    );
+    assert_eq!(r["pass"], true, "{r}");
+    let r = ok(
+        "vork_light_rig",
+        serde_json::json!({"scene": moved, "subject": "blue", "replace": true}),
+    );
+    assert_eq!(
+        (r["lights"].as_array().unwrap().len(), &r["lights_removed"]),
+        (3, &2.into())
+    );
+    assert_eq!(
+        std::fs::read(&scene).unwrap(),
+        before,
+        "source scene changed"
+    );
+    let r = call!(
+        99,
+        "vork_camera_move",
+        serde_json::json!({"scene": scene, "subject": "blue", "out": scene})
+    );
+    assert_eq!(r["result"]["isError"], true);
 
     assert_eq!(
         call!(6, "vork_status", serde_json::json!({}))["result"]["isError"],
@@ -188,9 +238,7 @@ fn end_to_end() {
     assert_eq!(r["result"]["isError"], false);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(
-            r["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
+            r["result"]["content"][0]["text"].as_str().unwrap()
         )
         .unwrap()["closed"],
         true
@@ -199,9 +247,7 @@ fn end_to_end() {
     let r = call!(17, "vork_session_close", serde_json::json!({}));
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(
-            r["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
+            r["result"]["content"][0]["text"].as_str().unwrap()
         )
         .unwrap()["closed"],
         false

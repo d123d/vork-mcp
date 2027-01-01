@@ -4,7 +4,14 @@
 //! driven over its public JSON-lines stdin/stdout contract. No Python.
 //!
 //! Tools: vork_status, vork_check, vork_ask, vork_render,
-//! vork_session_close, vork_help.
+//! vork_session_close, vork_help, plus the ported Blender-skill tools in
+//! audit.rs, shot.rs and photo.rs. `vork-mcp <tool> '<json>'` (or `-` for
+//! stdin) runs one tool from a shell.
+
+mod audit;
+mod math;
+mod photo;
+mod shot;
 
 use serde_json::{json, Map, Value};
 use std::fs::OpenOptions;
@@ -14,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const SERVER_INFO: (&str, &str) = ("vork-mcp", "1.0.0");
+const SERVER_INFO: (&str, &str) = ("vork-mcp", "1.1.0");
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_INLINE_BYTES: usize = 4 * 1024 * 1024;
 const HEAVY_WAIT_SECS: u64 = 120;
@@ -188,8 +195,9 @@ fn pid_alive(pid: i64) -> bool {
             .output();
         match out {
             Ok(o) => String::from_utf8_lossy(&o.stdout).lines().any(|l| {
-                l.split(',')
-                    .next()
+                // "image name","pid",...: names may hold commas.
+                l.split("\",\"")
+                    .nth(1)
                     .map(|c| c.trim_matches('"').parse::<i64>().ok() == Some(pid))
                     .unwrap_or(false)
             }),
@@ -514,6 +522,10 @@ fn text_content(text: String) -> Value {
     json!([{"type": "text", "text": text}])
 }
 
+fn text(v: &Value) -> Value {
+    text_content(serde_json::to_string_pretty(v).unwrap())
+}
+
 fn tool_status(state: &State) -> Result<Value, String> {
     let ver = run_cli(&["--version"], None, 15)?;
     let busy = gpu_busy_reason();
@@ -806,6 +818,13 @@ fn tools() -> Value {
         {"name": "vork_render", "description": "Open/update scene in a persistent warm Vork session, render to PNG/MP4, auto-fallback to CPU lavapipe if Muse/Seppia holds the RTX 4090, and return PNG inline.", "inputSchema": {"type": "object", "properties": {"scene": {"type": "string", "description": "Path to scene.json"}, "out": {"type": "string", "description": "Output file path (defaults to temp PNG)"}, "profile": {"type": "string", "description": "Render profile (e.g. std/previs, std/path, std/final)"}, "at": {"description": "Optional time (seconds) or frame"}, "set": {"type": "object", "description": "Optional render-call overrides (e.g. {\"camera\":\"main\"})"}, "gpu": {"type": "string", "enum": ["auto", "gpu", "cpu"], "default": "auto"}, "provisional": {"type": "boolean", "default": false}, "return_image": {"type": "boolean", "default": true}}, "required": ["scene"]}},
         {"name": "vork_session_close", "description": "Close the persistent warm Vork session and release GPU/RAM.", "inputSchema": {"type": "object", "properties": {}}},
         {"name": "vork_help", "description": "Query Vork built-in CLI help for a topic (e.g. 'render', 'materials', 'geo/terrain', 'sim/rigid').", "inputSchema": {"type": "object", "properties": {"topic": {"type": "string", "description": "Optional help topic"}, "all": {"type": "boolean", "default": false, "description": "Include full schema (--all)"}}}},
+        {"name": "vork_audit", "description": "Audit evaluated geometry of a scene.json or GLB (CPU): floating parts, z-fighting, duplicates, inside-out or broken meshes, missing UVs, triangle budget. Skinned parts are read in bind pose; they and instanced copies skip contact tests.", "inputSchema": {"type": "object", "properties": {"scene": {"type": "string"}, "node": {"type": "string", "description": "Audit only this mesh or asset node"}, "at": {"type": "number", "description": "Scene seconds"}, "contact_tol": {"type": "number", "default": 0.005, "description": "Metres"}, "ground": {"type": "number", "description": "Height of an implied floor"}, "max_triangles": {"type": "integer"}, "baseline": {"type": "string", "description": "Earlier report to diff against"}, "report": {"type": "string", "description": "Write the full JSON report here"}}, "required": ["scene"]}},
+        {"name": "vork_motion", "description": "Audit sampled motion of nodes or joints (asset/joint): pops, foot slide, loop seams, peak speed, gravity of a jump.", "inputSchema": {"type": "object", "properties": {"scene": {"type": "string"}, "nodes": {"type": ["string", "array"], "items": {"type": "string"}, "description": "Node name or list of names"}, "contacts": {"type": "array", "items": {"type": "string"}, "description": "Joints that must plant without sliding"}, "from": {"type": "integer"}, "to": {"type": "integer"}, "loop": {"type": "boolean"}, "ground": {"type": "number"}, "contact_tol": {"type": "number", "default": 0.01, "description": "Metres above the lowest point that still count as planted"}, "air": {"type": "array", "items": {"type": "integer"}, "description": "[first, last] airborne frames"}}, "required": ["scene"]}},
+        {"name": "vork_camera_move", "description": "Add a fitted, keyed camera around a subject and measure the framing. Writes a new scene file.", "inputSchema": {"type": "object", "properties": {"scene": {"type": "string"}, "subject": {"type": ["string", "array"], "items": {"type": "string"}, "description": "Node name or list of names"}, "move": {"type": "string", "enum": ["static", "orbit", "turntable", "push_in", "pull_out", "crane", "truck", "dolly_zoom"], "default": "orbit"}, "amount": {"type": "number", "description": "Degrees for orbit, turntable and crane; fraction of distance for push, pull and dolly_zoom; subject diameters for truck"}, "yaw": {"type": "number", "default": 30, "description": "Degrees from +Z"}, "pitch": {"type": "number", "default": 12}, "lens": {"type": "number", "default": 50}, "fstop": {"type": "number", "description": "Turns on depth of field, focused on the subject"}, "distance": {"type": "number"}, "margin": {"type": "number", "default": 1.05}, "aim_offset": {"type": "array", "items": {"type": "number"}}, "shake": {"type": "number", "description": "Handheld amplitude in metres"}, "name": {"type": "string"}, "profile": {"type": "string"}, "out": {"type": "string", "description": "New scene file; default sits beside the source, which is never changed"}}, "required": ["scene", "subject"]}},
+        {"name": "vork_light_rig", "description": "Add area lights around a subject, placed from the camera side and scaled to its size. Writes a new scene file.", "inputSchema": {"type": "object", "properties": {"scene": {"type": "string"}, "subject": {"type": ["string", "array"], "items": {"type": "string"}, "description": "Node name or list of names"}, "rig": {"type": "string", "enum": ["three_point", "rembrandt", "butterfly", "rim", "product"], "default": "three_point"}, "camera": {"type": "string"}, "yaw": {"type": "number"}, "key_side": {"type": "string", "enum": ["left", "right"], "default": "right"}, "intensity": {"type": "number", "default": 1}, "distance": {"type": "number"}, "replace": {"type": "boolean", "description": "Drop the other non-environment lights at the top level of the copy"}, "profile": {"type": "string"}, "out": {"type": "string", "description": "New scene file; default sits beside the source, which is never changed"}}, "required": ["scene", "subject"]}},
+        {"name": "vork_gait", "description": "Plan a walk, run or jump for a rigged asset: planted IK feet with heel-to-toe roll, body bob, lean and arm swing. Mixamo joint names are found by default. Writes a new scene file.", "inputSchema": {"type": "object", "properties": {"scene": {"type": "string"}, "actor": {"type": "string", "description": "Root asset node, standing on its origin and facing +Z"}, "gait": {"type": "string", "enum": ["walk", "run", "jump"], "default": "walk"}, "joints": {"type": "object", "description": "{left, right}: [thigh, shin, ankle, toe] or those plus [upper arm, forearm, hand, shoulder]"}, "heading": {"type": "number", "description": "Degrees to turn the walking direction from the actor +Z"}, "start": {"type": "number", "default": 10, "description": "Frame of the first lift"}, "step": {"type": "number", "description": "Step in leg lengths"}, "step_seconds": {"type": "number"}, "lift": {"type": "number"}, "lean": {"type": "number"}, "arm": {"type": "number"}, "distance": {"type": "number", "description": "Jump length in leg lengths"}, "apex": {"type": "number", "description": "Jump height in leg lengths"}, "profile": {"type": "string"}, "out": {"type": "string", "description": "New scene file; default sits beside the source, which is never changed"}}, "required": ["scene", "actor"]}},
+        {"name": "vork_photo_camera", "description": "Solve the vork camera of one photo from known 3D points and their pixels; optionally measure positions and heights in it.", "inputSchema": {"type": "object", "properties": {"image": {"type": "string"}, "image_size": {"type": "array", "items": {"type": "number"}}, "points": {"type": "array", "items": {"type": "object"}, "description": "[{world: [x, y, z] metres Y-up, px: [u, v]}], 4 or more, 6 advised"}, "lens": {"type": "number", "description": "Full-frame equivalent mm on the long side, if known"}, "focal_px": {"type": "number"}, "measure": {"type": "array", "items": {"type": "object"}, "description": "[{px: [u, v], plane_y: 0, top_px: [u, v]}]"}}, "required": ["points"]}},
+        {"name": "vork_compare", "description": "Compare a render with a reference picture: exposure in stops and tint per patch, pixel difference, side-by-side sheet.", "inputSchema": {"type": "object", "properties": {"reference": {"type": "string"}, "render": {"type": "string"}, "patches": {"type": "object", "description": "{name: [x0, y0, x1, y1]} in reference pixels; pick matt, evenly lit areas"}, "sheet": {"type": "string", "description": "Write a side-by-side PNG here"}}, "required": ["reference", "render"]}},
     ])
 }
 
@@ -817,6 +836,13 @@ fn dispatch(state: &mut State, name: &str, args: Map<String, Value>) -> Result<V
         "vork_render" => tool_render(state, &args),
         "vork_session_close" => tool_session_close(state),
         "vork_help" => tool_help(&args),
+        "vork_audit" => audit::tool(&args),
+        "vork_motion" => shot::motion(&args),
+        "vork_camera_move" => shot::camera_move(&args),
+        "vork_light_rig" => shot::light_rig(&args),
+        "vork_gait" => shot::gait(&args),
+        "vork_photo_camera" => photo::camera(&args),
+        "vork_compare" => photo::compare(&args),
         other => Err(format!("Unknown tool: {other}")),
     }
 }
@@ -825,7 +851,37 @@ fn send(obj: Value) {
     println!("{}", serde_json::to_string(&obj).unwrap());
 }
 
+/// `vork-mcp vork_audit '{"scene": "scene.json"}'`; `-` reads stdin.
+fn run_once(name: &str, arg: Option<String>) -> Result<(), String> {
+    let mut body = arg.unwrap_or_else(|| "{}".into());
+    if body == "-" {
+        body.clear();
+        std::io::stdin()
+            .read_to_string(&mut body)
+            .map_err(|e| e.to_string())?;
+    }
+    let args = serde_json::from_str(body.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("arguments must be a JSON object: {e}"))?;
+    let mut state = State { warm: None };
+    let content = dispatch(&mut state, name, args);
+    tool_session_close(&mut state)?;
+    for c in content?.as_array().into_iter().flatten() {
+        if let Some(t) = c["text"].as_str() {
+            println!("{t}");
+        }
+    }
+    Ok(())
+}
+
 fn main() {
+    let mut cli = std::env::args().skip(1);
+    if let Some(name) = cli.next() {
+        if let Err(e) = run_once(&name, cli.next()) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut state = State { warm: None };
     let stdin = std::io::stdin();
     for raw in stdin.lock().lines() {
@@ -886,7 +942,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_names_match_python_server() {
+    fn every_listed_tool_dispatches() {
         let tool_list = tools();
         let names: Vec<&str> = tool_list
             .as_array()
@@ -894,23 +950,28 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(
-            names,
-            [
-                "vork_status",
-                "vork_check",
-                "vork_ask",
-                "vork_render",
-                "vork_session_close",
-                "vork_help"
-            ]
-        );
+        assert_eq!(names.len(), 13);
+        // Without arguments a known tool complains about them; only an
+        // unlisted one is "Unknown".
+        for n in names
+            .iter()
+            .filter(|n| !["vork_status", "vork_help", "vork_session_close"].contains(n))
+        {
+            let e = dispatch(&mut State { warm: None }, n, Map::new()).unwrap_err();
+            assert!(!e.contains("Unknown tool"), "{n}: {e}");
+        }
     }
 
     #[test]
     fn base64_roundtrip_known_vector() {
         assert_eq!(base64_encode(b"Hello, world!"), "SGVsbG8sIHdvcmxkIQ==");
         assert_eq!(base64_encode(b""), "");
+    }
+
+    #[test]
+    fn live_and_dead_lock_holders() {
+        assert!(pid_alive(std::process::id() as i64));
+        assert!(!pid_alive(i32::MAX as i64));
     }
 
     #[test]

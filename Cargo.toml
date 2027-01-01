@@ -1,12 +1,13 @@
 [package]
 name = "vork-mcp"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Rust MCP server (stdio JSON-RPC 2.0) for Vork: warm `vork session`, GPU lock, CPU lavapipe fallback, inline PNG"
 
 [dependencies]
-serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
 serde_json = "1"
