@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -35,9 +36,10 @@ try:
 except Exception:
     heavy_job = None
 
-SERVER_INFO = {"name": "vork-mcp", "version": "0.1.0"}
+SERVER_INFO = {"name": "vork-mcp", "version": "0.2.0"}
 PROTOCOL_VERSION = "2024-11-05"
 MAX_INLINE_BYTES = 4 * 1024 * 1024
+IDLE_CLOSE_SEC = float(os.environ.get("VORK_MCP_IDLE_SEC", "600"))
 
 
 def _port_open(port: int) -> bool:
@@ -62,20 +64,38 @@ class _WarmVork:
         self.mode: str | None = None  # "gpu" or "cpu"
         self.scene: str | None = None
         self.revision: int | None = None
+        self._lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+
+    def _cancel_timer(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def touch(self) -> None:
+        with self._lock:
+            self._cancel_timer()
+            if self.session is not None and IDLE_CLOSE_SEC > 0:
+                self._timer = threading.Timer(IDLE_CLOSE_SEC, self.close)
+                self._timer.daemon = True
+                self._timer.start()
 
     def close(self) -> None:
-        if self.session is not None:
-            try:
-                self.session.close()
-            except Exception:
-                pass
-            self.session = None
-            self.mode = None
-            self.scene = None
-            self.revision = None
+        with self._lock:
+            self._cancel_timer()
+            if self.session is not None:
+                try:
+                    self.session.close()
+                except Exception:
+                    pass
+                self.session = None
+                self.mode = None
+                self.scene = None
+                self.revision = None
 
     def ensure(self, mode: str) -> Session:
         if self.session is not None and self.mode == mode:
+            self.touch()
             return self.session
         self.close()
         saved_env = {k: os.environ.get(k) for k in ("VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VORK_GPU", "LP_NUM_THREADS")}
@@ -92,6 +112,7 @@ class _WarmVork:
                     os.environ.pop(k, None)
                 self.session = Session()
             self.mode = mode
+            self.touch()
             return self.session
         finally:
             for k, v in saved_env.items():
@@ -214,6 +235,18 @@ def _tool_session_close(_args: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"type": "text", "text": json.dumps({"closed": was_open})}]
 
 
+def _tool_help(args: dict[str, Any]) -> list[dict[str, Any]]:
+    cmd = ["help"]
+    if args.get("topic"):
+        cmd.append(str(args["topic"]))
+    if args.get("all"):
+        cmd.append("--all")
+    res = _run_cli(cmd, timeout=30)
+    if res["returncode"] != 0:
+        raise RuntimeError(res["stderr"] or res["stdout"] or f"vork help exited {res['returncode']}")
+    return [{"type": "text", "text": res["stdout"]}]
+
+
 TOOLS = [
     {
         "name": "vork_status",
@@ -271,6 +304,17 @@ TOOLS = [
         "description": "Close the persistent warm Vork session and release GPU/RAM.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "vork_help",
+        "description": "Query Vork built-in CLI help for a topic (e.g. 'render', 'materials', 'geo/terrain', 'sim/rigid').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "description": "Optional help topic"},
+                "all": {"type": "boolean", "default": False, "description": "Include full schema (--all)"},
+            },
+        },
+    },
 ]
 
 DISPATCH = {
@@ -279,6 +323,7 @@ DISPATCH = {
     "vork_ask": _tool_ask,
     "vork_render": _tool_render,
     "vork_session_close": _tool_session_close,
+    "vork_help": _tool_help,
 }
 
 
