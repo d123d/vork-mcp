@@ -444,7 +444,7 @@ fn topology(p: &Part, size: f64) -> Topology {
     let q = (size * 1e-6).max(1e-9);
     let mut ids: HashMap<[i64; 3], u32> = HashMap::new();
     let mut edges: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
-    let (mut degenerate, mut volume) = (0, 0.0);
+    let (mut degenerate, mut volume, mut area) = (0, 0.0, 0.0);
     let c = p.tris[0][0];
     for t in &p.tris {
         let id = t.map(|v| {
@@ -455,7 +455,8 @@ fn topology(p: &Part, size: f64) -> Topology {
             degenerate += 1;
             continue;
         }
-        volume += dot(sub(t[0], c), cross(sub(t[1], c), sub(t[2], c)));
+        volume += dot(sub(t[0], c), cross(sub(t[1], c), sub(t[2], c))) / 6.0;
+        area += len(tri_normal(t)) / 2.0;
         for k in 0..3 {
             let (a, b) = (id[k], id[(k + 1) % 3]);
             let e = edges.entry((a.min(b), a.max(b))).or_default();
@@ -474,7 +475,10 @@ fn topology(p: &Part, size: f64) -> Topology {
         nonmanifold_edges: count(&|a, b| a + b > 2),
         flipped_edges: count(&|a, b| a + b == 2 && a != b),
         // A mirrored node flips winding in the file; renderers flip it back.
-        inside_out: open_edges == 0 && (volume < 0.0) != p.mirrored,
+        // Two-sided sheets (leaves, painted signs) close around no volume and have no inside.
+        inside_out: open_edges == 0
+            && volume.abs() > 1e-4 * area.powf(1.5)
+            && (volume < 0.0) != p.mirrored,
     }
 }
 
@@ -1180,10 +1184,13 @@ mod tests {
         let sunk = cube("sunk", [-3.0, -0.5, 0.0], [1.0; 3]); // top face level with the floor
         let mut inv = cube("inv", [0.0, 0.5, 3.0], [1.0; 3]);
         inv.tris.iter_mut().for_each(|t| t.swap(0, 1));
+        // A leaf drawn from both sides, rounded so that it holds a sliver of negative volume.
+        let mut leaf = cube("leaf", [0.0, 0.5, 4.5], [1.0, 1.0, 1e-6]);
+        leaf.tris.iter_mut().for_each(|t| t.swap(0, 1));
         let mut open = cube("open", [0.0, 0.5, -3.0], [1.0; 3]);
         open.tris.pop();
         let k = kinds(&audit(
-            &[floor, hover, a, b, sunk, inv, open],
+            &[floor, hover, a, b, sunk, inv, leaf, open],
             &[],
             0.005,
             None,
@@ -1200,6 +1207,7 @@ mod tests {
                 "{want:?} missing in {k:?}"
             );
         }
+        assert_eq!(k.iter().filter(|f| f.0 == "inside_out").count(), 1, "{k:?}");
         assert!(k.iter().any(|f| f.0 == "duplicate"));
         assert!(k.iter().any(|f| f.0 == "z_fighting"));
         assert_eq!(k.iter().filter(|f| f.0 == "floating").count(), 1, "{k:?}");

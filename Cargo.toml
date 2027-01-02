@@ -1,6 +1,6 @@
 [package]
 name = "vork-mcp"
-version = "1.1.1"
+version = "1.1.2"
 edition = "2021"
 license = "Apache-2.0"
 description = "Rust MCP server (stdio JSON-RPC 2.0) for Vork: warm `vork session`, GPU lock, CPU lavapipe fallback, inline PNG"
